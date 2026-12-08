@@ -618,6 +618,10 @@ func readStreamsInfo(r util.Reader) (*streamsInfo, error) {
 		return nil, errUnexpectedID
 	}
 
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
+
 	return s, nil
 }
 
@@ -941,6 +945,30 @@ func readHeader(r util.Reader) (*header, error) {
 
 	if h.streamsInfo == nil || h.filesInfo == nil {
 		return h, nil
+	}
+
+	// The number of files carrying data has to match the number of
+	// substreams described by the streams info, otherwise indexing the
+	// substream tables while opening members would read the wrong data.
+	substreams := uint64(0)
+	if h.streamsInfo.subStreamsInfo != nil {
+		for _, streams := range h.streamsInfo.subStreamsInfo.streams {
+			substreams += streams
+		}
+	} else {
+		substreams = uint64(h.streamsInfo.Folders())
+	}
+
+	nonEmpty := uint64(0)
+
+	for i := range h.filesInfo.file {
+		if !h.filesInfo.file[i].isEmptyStream {
+			nonEmpty++
+		}
+	}
+
+	if nonEmpty != substreams {
+		return nil, errInconsistentStreams
 	}
 
 	j := 0

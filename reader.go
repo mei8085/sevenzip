@@ -542,6 +542,10 @@ func (z *Reader) init(r io.ReaderAt, size int64) (err error) {
 			}
 
 			if !fh.isEmptyStream && !fh.isEmptyFile {
+				if z.si == nil {
+					return errInconsistentStreams
+				}
+
 				f.folder, _, _ = header.streamsInfo.FileFolderAndSize(j)
 
 				// Make an exported copy of the folder index

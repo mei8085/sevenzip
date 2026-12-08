@@ -24,6 +24,7 @@ var (
 	errMultipleOutputStreams = errors.New("more than one output stream")
 	errNoBoundStream         = errors.New("cannot find bound stream")
 	errNoUnboundStream       = errors.New("expecting one unbound output stream")
+	errInconsistentStreams   = errors.New("sevenzip: inconsistent stream information")
 )
 
 // CryptoReadCloser adds a Password method to decompressors.
@@ -185,6 +186,136 @@ func (f *folder) unpackSize() uint64 {
 	return f.size[len(f.size)-1]
 }
 
+// validate checks the internal consistency of the folder description so that
+// any contradiction between the coder, bind pair and packed stream tables is
+// reported while the archive is being opened rather than when a member is
+// read.
+//
+//nolint:cyclop
+func (f *folder) validate() error {
+	// Every coder must describe exactly one output stream, otherwise
+	// connecting the coder chain would silently drop or mix streams.
+	input, output := uint64(0), uint64(0)
+
+	for _, c := range f.coder {
+		if c.out != 1 {
+			return errInconsistentStreams
+		}
+
+		if c.in == 0 || input+c.in > f.in {
+			return errInconsistentStreams
+		}
+
+		input += c.in
+		output += c.out
+	}
+
+	if input != f.in || output != f.out || len(f.size) != int(f.out) { //nolint:gosec
+		return errInconsistentStreams
+	}
+
+	// Every bind pair must connect an existing coder output to an existing
+	// coder input, and no stream may be bound twice.
+	inputs := make(map[uint64]struct{}, len(f.bindPair))
+	outputs := make(map[uint64]struct{}, len(f.bindPair))
+
+	for _, bp := range f.bindPair {
+		if bp.in >= f.in || bp.out >= f.out {
+			return errInconsistentStreams
+		}
+
+		if _, ok := inputs[bp.in]; ok {
+			return errInconsistentStreams
+		}
+
+		if _, ok := outputs[bp.out]; ok {
+			return errInconsistentStreams
+		}
+
+		inputs[bp.in] = struct{}{}
+		outputs[bp.out] = struct{}{}
+	}
+
+	if uint64(len(f.bindPair)) != f.out-1 { //nolint:gosec
+		return errInconsistentStreams
+	}
+
+	// Validate the coder chain topology. With one output stream per coder
+	// the output slot index equals the coder index. A bind pair may only
+	// feed the output of an earlier coder into an input slot of a later
+	// coder, otherwise building the reader chain would fail or wire the
+	// streams together incorrectly.
+	inputStart := uint64(0)
+
+	coderInputRanges := make([][2]uint64, len(f.coder))
+
+	for i, c := range f.coder {
+		coderInputRanges[i] = [2]uint64{inputStart, inputStart + c.in}
+		inputStart += c.in
+	}
+
+	for _, bp := range f.bindPair {
+		// With one output per coder the output slot index identifies the
+		// coder producing the bound stream.
+		producer := int(bp.out) //nolint:gosec
+
+		// The bound input must belong to a coder later in the chain.
+		consumer := -1
+
+		for i, r := range coderInputRanges {
+			if bp.in >= r[0] && bp.in < r[1] {
+				consumer = i
+
+				break
+			}
+		}
+
+		if consumer < 0 || consumer <= producer {
+			return errInconsistentStreams
+		}
+	}
+
+	// The remaining inputs are the packed streams, each must be referenced
+	// exactly once and all indices must stay within the packed stream table.
+	if f.packedStreams != f.in-uint64(len(f.bindPair)) || uint64(len(f.packed)) != f.packedStreams { //nolint:gosec
+		return errInconsistentStreams
+	}
+
+	packed := make(map[uint64]struct{}, len(f.packed))
+
+	for _, input := range f.packed {
+		if input >= f.in {
+			return errInconsistentStreams
+		}
+
+		if f.findInBindPair(input) != nil {
+			return errInconsistentStreams
+		}
+
+		if _, ok := packed[input]; ok {
+			return errInconsistentStreams
+		}
+
+		packed[input] = struct{}{}
+	}
+
+	// Exactly one output stream is allowed to remain unbound, that is the
+	// unpacked data produced by the folder.
+	unbound := 0
+
+	for i := range f.out {
+		if f.findOutBindPair(i) == nil {
+			unbound++
+		}
+	}
+
+	if unbound != 1 {
+		return errInconsistentStreams
+	}
+
+	return nil
+}
+
 type unpackInfo struct {
 	folder []*folder
 	digest []uint32
@@ -208,6 +339,107 @@ func (si *streamsInfo) Folders() int {
 	}
 
 	return 0
+}
+
+// validate checks that the pack, unpack and substream descriptions agree with
+// each other. It is called as soon as a streams info block has been parsed,
+// which means plaintext and encoded headers are subject to exactly the same
+// rules, and an archive failing the checks is rejected while it is being
+// opened before any member list or member data is exposed.
+func (si *streamsInfo) validate() error {
+	folders := si.Folders()
+
+	if si.packInfo == nil || si.unpackInfo == nil || folders == 0 {
+		return errInconsistentStreams
+	}
+
+	// The packed stream tables must describe the same number of streams.
+	if len(si.packInfo.size) != int(si.packInfo.streams) { //nolint:gosec
+		return errInconsistentStreams
+	}
+
+	if len(si.packInfo.digest) != 0 && len(si.packInfo.digest) != int(si.packInfo.streams) { //nolint:gosec
+		return errInconsistentStreams
+	}
+
+	// Packed streams are consumed positionally by the folders, so the
+	// folders must collectively account for every packed stream exactly
+	// once. The per-folder packed entries identify which coder input slot
+	// each packed stream feeds.
+	packedStreams := uint64(0)
+	sizeIndex := 0
+
+	for i, f := range si.unpackInfo.folder {
+		if err := f.validate(); err != nil {
+			return err
+		}
+
+		packedStreams += f.packedStreams
+
+		if len(si.unpackInfo.digest) != 0 && len(si.unpackInfo.digest) != folders {
+			return errInconsistentStreams
+		}
+
+		if si.subStreamsInfo == nil {
+			continue
+		}
+
+		if i >= len(si.subStreamsInfo.streams) {
+			return errInconsistentStreams
+		}
+
+		// A folder with no substreams produces no data and has no entries
+		// in the shared substream size table.
+		subs := si.subStreamsInfo.streams[i]
+		if subs == 0 {
+			continue
+		}
+
+		// The explicit substream sizes must fit within the unpacked output
+		// of the folder; the final substream makes up the remainder.
+		if si.subStreamsInfo.size != nil {
+			if sizeIndex+int(subs) > len(si.subStreamsInfo.size) { //nolint:gosec
+				return errInconsistentStreams
+			}
+
+			total := uint64(0)
+
+			for j := uint64(1); j < subs; j++ {
+				total += si.subStreamsInfo.size[sizeIndex+int(j)-1] //nolint:gosec
+			}
+
+			if total > f.unpackSize() {
+				return errInconsistentStreams
+			}
+
+			sizeIndex += int(subs) //nolint:gosec
+		}
+	}
+
+	if packedStreams != si.packInfo.streams {
+		return errInconsistentStreams
+	}
+
+	if si.subStreamsInfo != nil {
+		files := uint64(0)
+		for _, streams := range si.subStreamsInfo.streams {
+			files += streams
+		}
+
+		if len(si.subStreamsInfo.streams) != folders {
+			return errInconsistentStreams
+		}
+
+		if si.subStreamsInfo.size != nil && uint64(len(si.subStreamsInfo.size)) != files { //nolint:gosec
+			return errInconsistentStreams
+		}
+
+		if len(si.subStreamsInfo.digest) != 0 && uint64(len(si.subStreamsInfo.digest)) != files { //nolint:gosec
+			return errInconsistentStreams
+		}
+	}
+
+	return nil
 }
 
 func (si *streamsInfo) FileFolderAndSize(file int) (int, uint64, uint32) {
