@@ -51,9 +51,12 @@ var (
 	errUnexpectedID           = errors.New("sevenzip: unexpected id")
 	errMissingUnpackInfo      = errors.New("sevenzip: missing unpack info")
 	errWrongNumberOfFilenames = errors.New("sevenzip: wrong number of filenames")
+	errWrongNumberOfStreams   = errors.New("sevenzip: wrong number of unpack streams")
 	errUint64NonZero          = errors.New("sevenzip: uint64 value must be non-zero")
 	errUint64TooLarge         = errors.New("sevenzip: uint64 value too large")
 	errInvalidBindPair        = errors.New("sevenzip: invalid bind pair")
+	errInvalidSubStreamSize   = errors.New("sevenzip: substream sizes exceed folder unpack size")
+	errMissingSubStreamSize   = errors.New("sevenzip: missing substream sizes")
 )
 
 func checkUint64(v uint64, nonZero bool) error {
@@ -495,7 +498,7 @@ func readSubStreamsInfo(r util.Reader, folder []*folder) (*subStreamsInfo, error
 	s.streams = make([]uint64, len(folder))
 	if id == idNumUnpackStream {
 		for i := range s.streams {
-			if s.streams[i], err = readUint64(r); err != nil {
+			if s.streams[i], err = readUint64Bounded(r, false); err != nil {
 				return nil, err
 			}
 		}
@@ -514,10 +517,12 @@ func readSubStreamsInfo(r util.Reader, folder []*folder) (*subStreamsInfo, error
 	files := uint64(0)
 	for _, v := range s.streams {
 		files += v
-	}
 
-	if err := checkUint64(files, false); err != nil {
-		return nil, err
+		// Check after each addition otherwise the total can overflow and
+		// wrap around to a small enough value to pass the check.
+		if err := checkUint64(files, false); err != nil {
+			return nil, err
+		}
 	}
 
 	if id == idSize {
@@ -529,24 +534,42 @@ func readSubStreamsInfo(r util.Reader, folder []*folder) (*subStreamsInfo, error
 				continue
 			}
 
-			total := uint64(0)
+			var (
+				total      = uint64(0)
+				unpackSize = folder[i].unpackSize()
+			)
 
 			for j := uint64(1); j < s.streams[i]; j++ {
 				if s.size[k], err = readUint64(r); err != nil {
 					return nil, err
 				}
 
+				// The substream sizes within a folder cannot add up to
+				// more than the folder unpacks to, otherwise the size of
+				// the remaining substream would underflow.
+				if s.size[k] > unpackSize-total {
+					return nil, errInvalidSubStreamSize
+				}
+
 				total += s.size[k]
 				k++
 			}
 
-			s.size[k] = folder[i].unpackSize() - total
+			s.size[k] = unpackSize - total
 			k++
 		}
 
 		id, err = r.ReadByte()
 		if err != nil {
 			return nil, fmt.Errorf("readSubStreamsInfo: ReadByte error: %w", err)
+		}
+	} else {
+		// Without any sizes, the individual substream sizes cannot be
+		// determined for any folder with more than one substream.
+		for _, v := range s.streams {
+			if v > 1 {
+				return nil, errMissingSubStreamSize
+			}
 		}
 	}
 
@@ -944,6 +967,27 @@ func readHeader(r util.Reader) (*header, error) {
 	}
 
 	j := 0
+
+	for i := range h.filesInfo.file {
+		if !h.filesInfo.file[i].isEmptyStream {
+			j++
+		}
+	}
+
+	// Each substream corresponds to exactly one file with a non-empty
+	// stream, so the two counts must agree.
+	if h.streamsInfo.subStreamsInfo != nil {
+		total := uint64(0)
+		for _, v := range h.streamsInfo.subStreamsInfo.streams {
+			total += v
+		}
+
+		if uint64(j) != total { //nolint:gosec
+			return nil, errWrongNumberOfStreams
+		}
+	}
+
+	j = 0
 
 	for i := range h.filesInfo.file {
 		if h.filesInfo.file[i].isEmptyStream {

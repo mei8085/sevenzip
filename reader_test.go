@@ -213,6 +213,25 @@ func TestOpenReader(t *testing.T) {
 			name: "ppmd",
 			file: "ppmd.7z",
 		},
+		{
+			name: "solid archive with multi-coder folder",
+			file: "solid_lzma2_delta.7z",
+		},
+		{
+			name: "substream sizes exceed folder unpack size",
+			file: "substream_overflow.7z",
+			err:  sevenzip.ErrInvalidSubStreamSize,
+		},
+		{
+			name: "missing substream sizes",
+			file: "substream_missing_sizes.7z",
+			err:  sevenzip.ErrMissingSubStreamSize,
+		},
+		{
+			name: "wrong number of unpack streams",
+			file: "substream_wrong_count.7z",
+			err:  sevenzip.ErrWrongNumberOfStreams,
+		},
 	}
 
 	for _, table := range tables {
@@ -433,6 +452,50 @@ func TestFS(t *testing.T) {
 	if err := fstest.TestFS(r, "Asm/arm/7zCrcOpt.asm", "bin/x64/7zr.exe"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestSubStreamSizeConsistency checks that the same content packed into a
+// folder as a single member or split into multiple members publishes the
+// same total uncompressed size, and that a multi-coder folder still
+// extracts completely.
+func TestSubStreamSizeConsistency(t *testing.T) {
+	t.Parallel()
+
+	extract := func(file string) (uint64, []byte) {
+		r, err := sevenzip.OpenReader(filepath.Join("testdata", file))
+		require.NoError(t, err)
+
+		defer func() {
+			require.NoError(t, r.Close())
+		}()
+
+		var (
+			total   uint64
+			content []byte
+		)
+
+		for _, f := range r.File {
+			total += f.UncompressedSize
+
+			rc, err := f.Open()
+			require.NoError(t, err)
+
+			b, err := io.ReadAll(rc)
+			require.NoError(t, err)
+			require.NoError(t, rc.Close())
+			require.EqualValues(t, f.UncompressedSize, len(b))
+
+			content = append(content, b...)
+		}
+
+		return total, content
+	}
+
+	singleSize, singleContent := extract("single_member.7z")
+	multiSize, multiContent := extract("multi_member.7z")
+
+	assert.Equal(t, singleSize, multiSize)
+	assert.Equal(t, singleContent, multiContent)
 }
 
 // TestBraRead is a separate test as the example archive cannot be added to
