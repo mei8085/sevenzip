@@ -51,6 +51,7 @@ var (
 	errUnexpectedID           = errors.New("sevenzip: unexpected id")
 	errMissingUnpackInfo      = errors.New("sevenzip: missing unpack info")
 	errWrongNumberOfFilenames = errors.New("sevenzip: wrong number of filenames")
+	errPropertyLength         = errors.New("sevenzip: property length mismatch")
 	errUint64NonZero          = errors.New("sevenzip: uint64 value must be non-zero")
 	errUint64TooLarge         = errors.New("sevenzip: uint64 value too large")
 	errInvalidBindPair        = errors.New("sevenzip: invalid bind pair")
@@ -792,10 +793,14 @@ func readFilesInfo(r util.Reader) (*filesInfo, error) {
 			break
 		}
 
-		length, err := readUint64(r)
+		length, err := readUint64Bounded(r, false)
 		if err != nil {
 			return nil, err
 		}
+
+		// Limit each property to its declared length so it can't
+		// read into the next one
+		r := &propertyReader{r: r, n: length}
 
 		switch property {
 		case idEmptyStream:
@@ -870,18 +875,95 @@ func readFilesInfo(r util.Reader) (*filesInfo, error) {
 			for i, a := range attributes {
 				f.file[i].Attributes = a
 			}
-		case idStartPos:
-			return nil, errors.New("sevenzip: TODO idStartPos") //nolint:err113
-		case idDummy:
-			if _, err := io.CopyN(io.Discard, r, int64(length)); err != nil { //nolint:gosec
-				return nil, fmt.Errorf("readFilesInfo: CopyN error: %w", err)
-			}
 		default:
-			return nil, errUnexpectedID
+			// Skip padding (idDummy), anti-items (idAnti), comments
+			// (idComment), start positions (idStartPos) and any
+			// properties that aren't recognised, as 7-Zip does
+			if err := skipProperty(r, length); err != nil {
+				return nil, err
+			}
+		}
+
+		// As 7-Zip does, reject properties with unused data
+		if r.n != 0 {
+			return nil, errPropertyLength
 		}
 	}
 
 	return f, nil
+}
+
+// propertyReader limits reading to the declared length of a property.
+type propertyReader struct {
+	r util.Reader
+	n uint64
+}
+
+func (pr *propertyReader) Read(p []byte) (int, error) {
+	if pr.n == 0 {
+		return 0, io.EOF
+	}
+
+	if uint64(len(p)) > pr.n {
+		p = p[:pr.n]
+	}
+
+	n, err := pr.r.Read(p)
+	pr.n -= uint64(n) //nolint:gosec
+
+	return n, err //nolint:wrapcheck
+}
+
+func (pr *propertyReader) ReadByte() (byte, error) {
+	if pr.n == 0 {
+		return 0, io.EOF
+	}
+
+	b, err := pr.r.ReadByte()
+	if err != nil {
+		return 0, err //nolint:wrapcheck
+	}
+
+	pr.n--
+
+	return b, nil
+}
+
+// skipProperty discards the data of a property that isn't needed.
+func skipProperty(r io.Reader, length uint64) error {
+	if err := checkUint64(length, false); err != nil {
+		return err
+	}
+
+	if _, err := io.CopyN(io.Discard, r, int64(length)); err != nil { //nolint:gosec
+		return fmt.Errorf("skipProperty: CopyN error: %w", err)
+	}
+
+	return nil
+}
+
+// readArchiveProperties skips over the archive properties, none of which are
+// currently defined, as 7-Zip does.
+func readArchiveProperties(r util.Reader) error {
+	for {
+		id, err := r.ReadByte()
+		if err != nil {
+			return fmt.Errorf("readArchiveProperties: ReadByte error: %w", err)
+		}
+
+		if id == idEnd {
+			return nil
+		}
+
+		length, err := readUint64(r)
+		if err != nil {
+			return err
+		}
+
+		if err := skipProperty(r, length); err != nil {
+			return err
+		}
+	}
 }
 
 //nolint:cyclop,funlen
@@ -894,13 +976,14 @@ func readHeader(r util.Reader) (*header, error) {
 	}
 
 	if id == idArchiveProperties {
-		/*
-			id, err = r.ReadByte()
-			if err != nil {
-				return nil, fmt.Errorf("readHeader: ReadByte error: %w", err)
-			}
-		*/
-		return nil, errors.New("sevenzip: TODO idArchiveProperties") //nolint:err113
+		if err := readArchiveProperties(r); err != nil {
+			return nil, err
+		}
+
+		id, err = r.ReadByte()
+		if err != nil {
+			return nil, fmt.Errorf("readHeader: ReadByte error: %w", err)
+		}
 	}
 
 	if id == idAdditionalStreamsInfo {
