@@ -54,7 +54,12 @@ func calculateKey(password string, cycles int, salt []byte) ([]byte, error) {
 		return key, nil
 	}
 
-	b := bytes.NewBuffer(salt)
+	// Copy the salt into a buffer that is owned by this function. The salt
+	// passed in is usually a sub-slice of the coder properties which must
+	// not be modified, otherwise re-reading a member with the same archive
+	// later would derive the key from corrupted properties (e.g. the IV).
+	b := new(bytes.Buffer)
+	_, _ = b.Write(salt)
 
 	// Convert password to UTF-16LE
 	utf16le := unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM)

@@ -115,7 +115,10 @@ func NewReader(p []byte, _ uint64, readers []io.ReadCloser) (io.ReadCloser, erro
 		return nil, errInsufficientProperties
 	}
 
-	rc.salt = p[2 : 2+salt]
+	// Copy the salt so the reader doesn't retain a reference to the coder
+	// properties.
+	rc.salt = make([]byte, salt)
+	copy(rc.salt, p[2:2+salt])
 	rc.iv = make([]byte, aes.BlockSize)
 	copy(rc.iv, p[2+salt:])
 

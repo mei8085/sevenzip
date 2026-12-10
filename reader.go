@@ -103,6 +103,14 @@ func (fr *fileReader) Read(p []byte) (int, error) {
 	n, err := fr.rc.Read(p)
 	fr.n -= int64(n)
 
+	// The underlying stream ended before the member was fully read. This
+	// happens, for example, when an encrypted member is read with the wrong
+	// password and the decompressor stops early. Never silently return a
+	// short (or empty) result as if it were successful.
+	if errors.Is(err, io.EOF) && fr.n > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+
 	if err != nil && !errors.Is(err, io.EOF) {
 		e := &ReadError{
 			Err: err,

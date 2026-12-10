@@ -355,6 +355,159 @@ func TestOpenReaderWithWrongPassword(t *testing.T) {
 	})
 }
 
+// readMember reads the full contents of a member of the archive.
+func readMember(tb testing.TB, f *sevenzip.File) []byte {
+	tb.Helper()
+
+	rc, err := f.Open()
+	require.NoError(tb, err)
+
+	defer func() {
+		require.NoError(tb, rc.Close())
+	}()
+
+	b, err := io.ReadAll(rc)
+	require.NoError(tb, err)
+
+	return b
+}
+
+// TestOpenReaderWithPasswordRepeatedRead ensures that opening the same
+// encrypted member more than once, including after a partial read, always
+// yields the same contents. Deriving the key must not corrupt the coder
+// properties that are reused for every subsequent open.
+func TestOpenReaderWithPasswordRepeatedRead(t *testing.T) {
+	t.Parallel()
+
+	tables := []struct {
+		name, file, password string
+	}{
+		{
+			name:     "unencrypted headers compressed files",
+			file:     "t4.7z",
+			password: testPassword,
+		},
+		{
+			name:     "unencrypted headers uncompressed files",
+			file:     "t5.7z",
+			password: testPassword,
+		},
+		{
+			name:     "issue 75",
+			file:     "7zcracker.7z",
+			password: "876",
+		},
+		{
+			name:     "multiple folders",
+			file:     "aes7z.7z",
+			password: testPassword,
+		},
+	}
+
+	for _, table := range tables {
+		t.Run(table.name, func(t *testing.T) {
+			t.Parallel()
+
+			r, err := sevenzip.OpenReaderWithPassword(filepath.Join("testdata", table.file), table.password)
+			require.NoError(t, err)
+
+			defer func() {
+				require.NoError(t, r.Close())
+			}()
+
+			for _, f := range r.File {
+				if f.FileHeader.FileInfo().IsDir() {
+					continue
+				}
+
+				want := readMember(t, f)
+
+				require.Equal(t, f.UncompressedSize, uint64(len(want)) /*nolint:gosec*/)
+				assert.Equal(t, f.CRC32, crc32.ChecksumIEEE(want))
+
+				for range 5 {
+					assert.Equal(t, want, readMember(t, f))
+				}
+
+				// A partial read that is closed early returns the stream to
+				// the pool; reopening must seek back to the member start and
+				// still produce identical contents.
+				rc, err := f.Open()
+				require.NoError(t, err)
+
+				if partial := min(int64(len(want)), 1024) / 2; partial > 0 { //nolint:gosec
+					_, err = io.CopyN(io.Discard, rc, partial)
+					require.NoError(t, err)
+				}
+
+				require.NoError(t, rc.Close())
+
+				assert.Equal(t, want, readMember(t, f))
+			}
+		})
+	}
+}
+
+// TestOpenReaderWithWrongPasswordShortRead ensures that a wrong password can
+// never silently produce empty or truncated contents: a successful read must
+// return exactly the advertised number of bytes, and any failure must be
+// reported (flagged as encrypted) instead of being swallowed.
+func TestOpenReaderWithWrongPasswordShortRead(t *testing.T) {
+	t.Parallel()
+
+	files := []string{"t2.7z", "t3.7z", "t4.7z", "t5.7z", "aes7z.7z", "7zcracker.7z"}
+	passwords := []string{"", "x", "notpassword"}
+
+	for _, file := range files {
+		for _, password := range passwords {
+			t.Run(file+"/"+password, func(t *testing.T) {
+				t.Parallel()
+
+				r, err := sevenzip.OpenReaderWithPassword(filepath.Join("testdata", file), password)
+				if err != nil {
+					var e *sevenzip.ReadError
+					require.ErrorAs(t, err, &e)
+					assert.True(t, e.Encrypted)
+
+					return
+				}
+
+				defer func() {
+					require.NoError(t, r.Close())
+				}()
+
+				for _, f := range r.File {
+					if f.FileHeader.FileInfo().IsDir() {
+						continue
+					}
+
+					rc, err := f.Open()
+					if err != nil {
+						var e *sevenzip.ReadError
+						require.ErrorAs(t, err, &e)
+						assert.True(t, e.Encrypted)
+
+						continue
+					}
+
+					b, err := io.ReadAll(rc)
+					require.NoError(t, rc.Close())
+
+					if err != nil {
+						var e *sevenzip.ReadError
+						require.ErrorAs(t, err, &e)
+						assert.True(t, e.Encrypted)
+
+						continue
+					}
+
+					assert.Equal(t, f.UncompressedSize, uint64(len(b)) /*nolint:gosec*/)
+				}
+			})
+		}
+	}
+}
+
 func TestNewReader(t *testing.T) {
 	t.Parallel()
 
@@ -435,11 +588,26 @@ func TestFS(t *testing.T) {
 	}
 }
 
+// checkEncryptedError asserts that err is a [sevenzip.ReadError] flagged as
+// encrypted. It always returns nil so callers can continue after the
+// assertion has recorded any failure.
+func checkEncryptedError(tb testing.TB, err error) error {
+	tb.Helper()
+
+	var e *sevenzip.ReadError
+	if assert.ErrorAs(tb, err, &e) {
+		assert.True(tb, e.Encrypted)
+	}
+
+	return nil
+}
+
 // TestBraRead is a separate test as the example archive cannot be added to
 // the existing test cases in TestOpenReader as it triggers an error in the
 // LZMA library which is unrelated to the bug that it is a test case for.
-// However extracting this one file is enough to demonstrate the bug and
-// validate the fix so it's here as a separate test.
+// The archive is encrypted and no password is supplied so reading the file
+// must report an error instead of silently returning empty content; the test
+// also ensures the failure is reported promptly and never hangs.
 func TestBraRead(t *testing.T) {
 	t.Parallel()
 
@@ -458,16 +626,25 @@ func TestBraRead(t *testing.T) {
 
 		file, err := r.Open("Plug 1.2/Plug 1.2.exe")
 		if err != nil {
-			return err
+			return checkEncryptedError(t, err)
 		}
 
 		defer func() {
 			err = errors.Join(err, file.Close())
 		}()
 
-		if _, err = io.ReadAll(file); err != nil {
-			return err
+		b, rerr := io.ReadAll(file)
+		if rerr != nil {
+			return checkEncryptedError(t, rerr)
 		}
+
+		// Reading an encrypted member without the password must never
+		// present a successful but truncated result: a nil error is only
+		// acceptable if the full member was returned.
+		info, ierr := file.Stat()
+		require.NoError(t, ierr)
+
+		assert.Equal(t, info.Size(), int64(len(b))) //nolint:gosec
 
 		return nil
 	})
@@ -648,6 +825,57 @@ func benchmarkArchive(b *testing.B, file, password string, optimised bool) {
 
 func BenchmarkAES7z(b *testing.B) {
 	benchmarkArchive(b, "aes7z.7z", testPassword, true)
+}
+
+// benchmarkAES7zRepeatedRead measures repeated full reads of every member
+// sharing the same key derivation so that the key cache is exercised. It is
+// the workload guarded by the requirement that 20 consecutive full reads must
+// stay within 1.3x of the previous implementation.
+func benchmarkAES7zRepeatedRead(b *testing.B, file, password string) {
+	b.Helper()
+
+	// Aim for 20 full reads per iteration.
+	inner := 20
+
+	for range b.N {
+		r, err := sevenzip.OpenReaderWithPassword(filepath.Join("testdata", file), password)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		for range inner {
+			for _, f := range r.File {
+				if f.FileHeader.FileInfo().IsDir() {
+					continue
+				}
+
+				rc, err := f.Open()
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				if _, err := io.Copy(io.Discard, rc); err != nil {
+					b.Fatal(err)
+				}
+
+				if err := rc.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+
+		if err := r.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkAES7zRepeatedRead(b *testing.B) {
+	benchmarkAES7zRepeatedRead(b, "aes7z.7z", testPassword)
+}
+
+func BenchmarkAES7zRepeatedReadIssue75(b *testing.B) {
+	benchmarkAES7zRepeatedRead(b, "7zcracker.7z", "876")
 }
 
 func BenchmarkBzip2(b *testing.B) {
